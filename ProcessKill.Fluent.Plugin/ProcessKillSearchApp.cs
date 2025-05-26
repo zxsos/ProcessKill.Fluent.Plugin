@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Blast.API.Search;
@@ -29,27 +30,15 @@ namespace ProcessKill.Fluent.Plugin
                 SearchAllTime = ApplicationSearchTime.Moderate,
                 DefaultSearchTags = new List<SearchTag>
                 {
-                    new()
-                    {
-                        Name = ProcessKillSearchResult.KillTag,
-                        IconGlyph = ProcessKillSearchOperation.KillIconGlyph
-                    },
-                    new()
-                    {
-                        Name = ProcessKillSearchResult.KillAllTag,
-                        IconGlyph = ProcessKillSearchOperation.KillIconGlyph
-                    }
+                    new() { Name = ProcessKillSearchResult.KillTag, IconGlyph = ProcessKillSearchOperation.KillIconGlyph },
+                    new() { Name = ProcessKillSearchResult.KillAllTag, IconGlyph = ProcessKillSearchOperation.KillIconGlyph }
                 }
             };
         }
 
-        public SearchApplicationInfo GetApplicationInfo()
-        {
-            return _applicationInfo;
-        }
+        public SearchApplicationInfo GetApplicationInfo() => _applicationInfo;
 
-        public IAsyncEnumerable<ISearchResult> SearchAsync(SearchRequest searchRequest,
-            CancellationToken cancellationToken)
+        public IAsyncEnumerable<ISearchResult> SearchAsync(SearchRequest searchRequest, CancellationToken cancellationToken)
         {
             string searchedText = searchRequest.SearchedText;
             string searchedTag = searchRequest.SearchedTag;
@@ -64,27 +53,96 @@ namespace ProcessKill.Fluent.Plugin
 
         private static IEnumerable<ISearchResult> SearchProcesses(string searchedText, string searchedTag)
         {
-            KillOperationType killOperationType = KillOperationType.Single;
-            if (searchedTag.Equals(ProcessKillSearchResult.KillAllTag, StringComparison.OrdinalIgnoreCase))
-                killOperationType = KillOperationType.All;
+            var killOperationType = searchedTag.Equals(ProcessKillSearchResult.KillAllTag, StringComparison.OrdinalIgnoreCase)
+                ? KillOperationType.All
+                : KillOperationType.Single;
+
+            if (int.TryParse(searchedText, out int processId))
+            {
+                Process? exactProcess = null;
+                try
+                {
+                    exactProcess = Process.GetProcessById(processId);
+                }
+                catch
+                {
+                    exactProcess?.Dispose();
+                }
+
+                if (exactProcess != null)
+                {
+                    yield return new ProcessKillSearchResult(exactProcess.ProcessName, searchedText, 1.0, exactProcess, killOperationType);
+                    exactProcess.Dispose();
+                }
+
+                var matchingProcesses = new List<(Process Process, double Score)>();
+                foreach (var process in Process.GetProcesses())
+                {
+                    try
+                    {
+                        if (process.Id.ToString().Contains(searchedText))
+                        {
+                            matchingProcesses.Add((process, process.Id == processId ? 1.0 : 0.8));
+                        }
+                        else
+                        {
+                            process.Dispose();
+                        }
+                    }
+                    catch
+                    {
+                        process.Dispose();
+                    }
+                }
+
+                foreach (var (process, score) in matchingProcesses.OrderByDescending(x => x.Score))
+                {
+                    yield return new ProcessKillSearchResult(process.ProcessName, searchedText, score, process, killOperationType);
+                    process.Dispose();
+                }
+                yield break;
+            }
 
             var processNames = new HashSet<string>();
-            foreach (Process process in Process.GetProcesses())
+            var processes = Process.GetProcesses();
+            foreach (var process in processes)
             {
-                string processName = process.ProcessName;
-                if (killOperationType == KillOperationType.All && processNames.Contains(processName))
-                    continue;
+                string? processName = null;
+                double score = 0;
+                bool shouldDispose = true;
 
-                processNames.Add(processName);
-                double score = processName.SearchTokens(searchedText);
-                if (score == 0)
-                    continue;
+                try
+                {
+                    processName = process.ProcessName;
+                    if (killOperationType == KillOperationType.All && processNames.Contains(processName))
+                    {
+                        continue;
+                    }
 
-                yield return new ProcessKillSearchResult(processName, searchedText, score, process, killOperationType);
-                process.Dispose();
+                    processNames.Add(processName);
+                    score = processName.SearchTokens(searchedText);
+                    if (score > 0)
+                    {
+                        shouldDispose = false;
+                    }
+                }
+                catch
+                {
+                    process.Dispose();
+                    continue;
+                }
+
+                if (score > 0 && processName != null)
+                {
+                    yield return new ProcessKillSearchResult(processName, searchedText, score, process, killOperationType);
+                    process.Dispose();
+                }
+                else if (shouldDispose)
+                {
+                    process.Dispose();
+                }
             }
         }
-
 
         public ValueTask<IHandleResult> HandleSearchResult(ISearchResult searchResult)
         {
@@ -100,9 +158,8 @@ namespace ProcessKill.Fluent.Plugin
             {
                 processById = Process.GetProcessById(processId);
             }
-            catch (Exception)
+            catch
             {
-                // Process already closed
                 return new ValueTask<IHandleResult>(new HandleResult(true, true));
             }
             
@@ -113,6 +170,7 @@ namespace ProcessKill.Fluent.Plugin
                 KillOperationType.Single => $"/pid {processId}",
                 _ => throw new ArgumentOutOfRangeException()
             };
+
             Process.Start(new ProcessStartInfo
             {
                 FileName = "taskkill",
@@ -127,7 +185,7 @@ namespace ProcessKill.Fluent.Plugin
             {
                 removeResult = processById.WaitForExit(5000);
             }
-            catch (Exception)
+            catch
             {
                 // process did not close
             }

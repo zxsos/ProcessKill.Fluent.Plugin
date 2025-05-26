@@ -52,10 +52,11 @@ namespace ProcessKill.Fluent.Plugin
                     Score += 4;
                 }
 
-                string processFile = process.MainModule?.FileName;
-                if (string.IsNullOrWhiteSpace(processFile))
-                    return;
-                PreviewImage = FileUtils.FileUtilsInstance.GetFileIconHighRes(processFile);
+                string? processFile = process.MainModule?.FileName;
+                if (!string.IsNullOrWhiteSpace(processFile))
+                {
+                    PreviewImage = FileUtils.FileUtilsInstance.GetFileIconHighRes(processFile);
+                }
             }
             catch (Exception)
             {
